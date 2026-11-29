@@ -183,13 +183,12 @@ BarWidget {
   }
 
   function openTui() {
-    var command = "omarchy-launch-or-focus-tui --app-id=org.omarchy.kvn-tui kvn"
+    var command = 'desktop_entry="$HOME/.local/share/applications/kvn-tui.desktop"; ' +
+      'if [ -f "$desktop_entry" ] && gio launch "$desktop_entry"; then exit 0; fi; ' +
+      "exec omarchy-launch-or-focus '(yarikov[.]kvn|org[.]omarchy[.]kvn-tui)' " +
+      "'omarchy-launch-terminal --app-id=yarikov.kvn --title=kvn -e kvn'"
     if (root.bar) root.bar.run(command)
-    else Quickshell.execDetached([
-      "omarchy-launch-or-focus-tui",
-      "--app-id=org.omarchy.kvn-tui",
-      "kvn"
-    ])
+    else Quickshell.execDetached(["bash", "-c", command])
     root.close()
   }
 
