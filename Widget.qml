@@ -185,7 +185,8 @@ BarWidget {
   function openTui() {
     var command = 'desktop_entry="$HOME/.local/share/applications/kvn.desktop"; ' +
       'if [ -f "$desktop_entry" ] && gio launch "$desktop_entry"; then exit 0; fi; ' +
-      'exec omarchy-launch-or-focus-tui --app-id=yarikov.kvn kvn'
+      "exec omarchy-launch-or-focus '^yarikov[.]kvn$' " +
+      "'omarchy-launch-tui --app-id=yarikov.kvn kvn'"
     if (root.bar) root.bar.run(command)
     else Quickshell.execDetached(["bash", "-c", command])
     root.close()
