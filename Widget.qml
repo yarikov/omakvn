@@ -719,7 +719,7 @@ BarWidget {
                 textFormat: Text.PlainText
                 text: profileRow.modelData.testing ? "…"
                   : profileRow.modelData.latencyMs === undefined ? ""
-                  : profileRow.modelData.latencyMs === null ? "unreachable"
+                  : profileRow.modelData.latencyMs === null ? "err"
                   : profileRow.modelData.latencyMs + " ms"
                 color: profileRow.modelData.latencyMs === null && !profileRow.modelData.testing ? Color.urgent : root.dim
                 font.family: root.fontFamily
