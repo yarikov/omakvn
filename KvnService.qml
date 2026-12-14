@@ -16,9 +16,10 @@ Item {
   // Whether `kvn` is on PATH. Optimistic until the first check finishes so
   // the "not installed" state never flashes when kvn is present.
   property bool installed: true
-  // A responding daemon proves kvn is present even when `kvn` is not on
-  // this shell's PATH, so only report it missing while the daemon is down.
-  readonly property bool missing: !installed && !daemonUp
+  // An open socket also covers a daemon whose executable is outside PATH.
+  readonly property bool missing: !installed && !daemonSocket.connected
+  property bool daemonOutdated: false
+  readonly property bool awaitingSnapshot: daemonSocket.connected && !daemonUp && !daemonOutdated
   // Idle | Connecting | ConnectPending | Connected
   property string connection: "Idle"
   property string activeProfileId: ""
@@ -43,24 +44,23 @@ Item {
   property string requiredPluginVersion: ""
   property var traffic: ({ up: 0, down: 0, upTotal: 0, downTotal: 0, conns: 0 })
 
-  // The bridge frames raw socket bytes before UTF-8 decoding and emits
-  // ASCII-only JSON. QML selects and bounds the fields that enter widget state.
+  // With ASCII snapshots each character is one wire byte, and chunk boundaries
+  // cannot split a UTF-8 character.
   readonly property int maxSocketLineLength: 16 * 1024 * 1024
+  readonly property int maxSocketDepth: 64
   readonly property int maxExternalStringLength: 1024
   readonly property int maxProfiles: 4096
   readonly property int maxRoutingModes: 1024
-  readonly property string bridgePath: {
-    var url = String(Qt.resolvedUrl("ipc_bridge.py"))
-    return decodeURIComponent(url.replace(/^file:\/\//, ""))
-  }
   property string _socketBuffer: ""
-  property bool _discardingOversizeLine: false
+  property bool _discardingLine: false
+  property bool _lineHadNonAscii: false
 
   readonly property bool connected: connection === "Connected"
   readonly property bool busy: connection === "Connecting" || connection === "ConnectPending"
 
   function markDaemonDown() {
     daemonUp = false
+    daemonOutdated = false
     connection = "Idle"
     activeProfileId = ""
     pendingProfileId = ""
@@ -68,13 +68,14 @@ Item {
     pluginOutdated = false
     requiredPluginVersion = ""
     traffic = ({ up: 0, down: 0, upTotal: 0, downTotal: 0, conns: 0 })
-    _socketBuffer = ""
-    _discardingOversizeLine = false
+    resetSocketLine()
+    _sawUnmarkedSnapshot = false
   }
 
   // --- socket plumbing ------------------------------------------------------
   property string uid: ""
-  readonly property var bridge: bridgeLoader.item
+  property int _socketIndex: 0
+  property bool _sawUnmarkedSnapshot: false
 
   readonly property string runtimeDir: {
     var xdg = Quickshell.env("XDG_RUNTIME_DIR") || ""
@@ -84,9 +85,16 @@ Item {
   readonly property var socketPaths: runtimeDir !== ""
     ? [runtimeDir + "/kvn/daemon.sock", runtimeDir + "/kvn-tui.sock"] : []
 
+  Component.onCompleted: reconnectSocket()
+
+  function writeCommand(cmd) {
+    daemonSocket.write(JSON.stringify(cmd) + "\n")
+    daemonSocket.flush()
+  }
+
   function send(cmd) {
-    if (!bridge || !bridge.running) return false
-    bridge.write(JSON.stringify(cmd) + "\n")
+    if (!daemonUp || !daemonSocket.connected) return false
+    writeCommand(cmd)
     return true
   }
 
@@ -100,16 +108,39 @@ Item {
   function setKillSwitch(enabled) { send({ cmd: "SetKillSwitch", enabled: enabled }) }
   function setAutoConnect(enabled) { send({ cmd: "SetAutoConnect", enabled: enabled }) }
 
-  // Destroy and recreate the bridge until the daemon socket is available.
   function reconnectSocket() {
-    bridgeLoader.active = false
+    if (daemonSocket.connected) {
+      if (awaitingSnapshot) daemonSocket.connected = false
+    } else if (socketPaths.length > 0) {
+      scheduleSocket(0, 0)
+    }
+  }
+
+  function scheduleSocket(index, delay) {
+    _socketIndex = index
+    reconnectDelay.interval = delay
     reconnectDelay.restart()
   }
 
   Timer {
     id: reconnectDelay
-    interval: 100
-    onTriggered: bridgeLoader.active = true
+    onTriggered: {
+      if (daemonSocket.connected) return
+      // Clear Quickshell's pending connection target before changing the path.
+      daemonSocket.connected = false
+      daemonSocket.path = root.socketPaths[root._socketIndex]
+      daemonSocket.connected = true
+    }
+  }
+
+  Timer {
+    id: attachTimeout
+    interval: 1500
+    onTriggered: {
+      // The daemon may broadcast UTF-8 before it processes Attach.
+      if (root._sawUnmarkedSnapshot) root.daemonOutdated = true
+      else daemonSocket.connected = false
+    }
   }
 
   function checkInstalled() {
@@ -135,49 +166,50 @@ Item {
   // `id -u` runs once at startup.
   Process {
     command: ["id", "-u"]
-    running: true
+    running: !(Quickshell.env("XDG_RUNTIME_DIR") || "")
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.uid = String(text || "").trim()
+      onStreamFinished: {
+        root.uid = String(text || "").trim()
+        root.reconnectSocket()
+      }
     }
   }
 
-  Loader {
-    id: bridgeLoader
-    active: root.socketPaths.length > 0
-    sourceComponent: Process {
-      command: ["python3", root.bridgePath].concat(root.socketPaths)
-      running: true
-      stdinEnabled: true
-      stdout: SplitParser {
-        // Bridge output is ASCII, so arbitrary read boundaries are safe.
-        splitMarker: ""
-        onRead: function(data) { root.handleSocketData(data) }
-      }
-      onExited: {
+  Socket {
+    id: daemonSocket
+    parser: SplitParser {
+      splitMarker: ""
+      onRead: function(data) { root.handleSocketData(data) }
+    }
+    onConnectionStateChanged: {
+      if (connected) {
+        attachTimeout.restart()
+        root.writeCommand({ cmd: "Attach", snapshot_encoding: "ascii" })
+      } else {
+        attachTimeout.stop()
         root.markDaemonDown()
+        root.scheduleSocket(0, root.installed ? 1000 : 10000)
       }
     }
-  }
-
-  // Flip the link off and on until the daemon answers. A failed connect
-  // leaves the Socket dead — it does not retry on its own. Back off while
-  // `kvn` is not found, but keep trying in case the daemon runs anyway.
-  Timer {
-    interval: root.installed ? 1000 : 10000
-    repeat: true
-    running: !root.daemonUp && root.socketPaths.length > 0
-    onTriggered: root.reconnectSocket()
+    onError: {
+      // Try the legacy path after Quickshell has closed the failed socket.
+      if (!connected) {
+        if (root._socketIndex + 1 < root.socketPaths.length)
+          root.scheduleSocket(root._socketIndex + 1, 0)
+        else
+          root.scheduleSocket(0, root.installed ? 1000 : 10000)
+      }
+    }
   }
 
   property string _profilesKey: ""
   property string _routingModesKey: ""
 
   function boundedString(value) {
-    if (value === undefined || value === null) return ""
-    var result = String(value)
-    return result.length <= maxExternalStringLength
-      ? result : result.slice(0, maxExternalStringLength)
+    if (typeof value !== "string") return ""
+    return value.length <= maxExternalStringLength
+      ? value : value.slice(0, maxExternalStringLength)
   }
 
   function routingModesOf(rawModes) {
@@ -193,6 +225,12 @@ Item {
     return modes
   }
 
+  function resetSocketLine() {
+    _socketBuffer = ""
+    _discardingLine = false
+    _lineHadNonAscii = false
+  }
+
   function handleSocketData(data) {
     var chunk = String(data)
     var offset = 0
@@ -200,40 +238,81 @@ Item {
     while (offset < chunk.length) {
       var newline = chunk.indexOf("\n", offset)
       var end = newline === -1 ? chunk.length : newline
-      var fragment = chunk.slice(offset, end)
-
-      if (!_discardingOversizeLine) {
-        if (_socketBuffer.length + fragment.length <= maxSocketLineLength) {
-          _socketBuffer += fragment
-        } else {
+      if (!_discardingLine) {
+        var space = maxSocketLineLength - _socketBuffer.length
+        var fragment = end - offset <= space ? chunk.slice(offset, end) : null
+        if (fragment !== null && /[^\x00-\x7f]/.test(fragment)) {
+          // Only use this record to detect a legacy daemon. Charge up to
+          // three UTF-8 bytes per non-ASCII UTF-16 code unit.
+          _lineHadNonAscii = true
+          fragment = daemonUp ? null : fragment.replace(/[^\x00-\x7f]/g, "???")
+        }
+        if (fragment === null || fragment.length > space) {
           _socketBuffer = ""
-          _discardingOversizeLine = true
+          _discardingLine = true
+        } else {
+          _socketBuffer += fragment
         }
       }
 
       if (newline === -1) return
 
-      if (!_discardingOversizeLine) {
+      if (!_discardingLine) {
         var line = _socketBuffer
         if (line.endsWith("\r")) line = line.slice(0, -1)
-        if (line !== "") handleLine(line)
+        if (line !== "") handleLine(line, _lineHadNonAscii)
       }
 
-      _socketBuffer = ""
-      _discardingOversizeLine = false
+      resetSocketLine()
       offset = newline + 1
     }
   }
 
-  function handleLine(data) {
+  function hasBoundedNesting(line) {
+    var depth = 0
+    // Skip batches of ordinary strings, separators, and primitive values.
+    // Each match advances to a bracket, an escaped or unterminated string,
+    // or the end of the batch.
+    var tokens = /(?:"[^"\\]*"|[^"{}\[\]]+){0,32}(["{}\[\]])?/g
+    var stringEnd = /["\\]/g
+    while (tokens.lastIndex < line.length) {
+      var c = tokens.exec(line)[1]
+      if (c === '"') {
+        stringEnd.lastIndex = tokens.lastIndex
+        var match
+        do {
+          match = stringEnd.exec(line)
+          if (!match) return false
+          if (match[0] === "\\") stringEnd.lastIndex++
+        } while (match[0] !== '"')
+        tokens.lastIndex = stringEnd.lastIndex
+      } else if (c === "[" || c === "{") {
+        if (++depth > maxSocketDepth) return false
+      } else if (c === "]" || c === "}") {
+        if (--depth < 0) return false
+      }
+    }
+    return depth === 0
+  }
+
+  function handleLine(data, hadNonAscii) {
+    if (!hasBoundedNesting(data)) return
     var snap
     try {
-      snap = JSON.parse(String(data))
+      snap = JSON.parse(data)
     } catch (e) {
       return
     }
     if (!snap || typeof snap !== "object" || Array.isArray(snap)
-        || snap.connection === undefined) return
+        || typeof snap.connection !== "string") return
+    if (snap.snapshot_encoding !== "ascii") {
+      if (!daemonUp) _sawUnmarkedSnapshot = true
+      return
+    }
+    if (hadNonAscii) return
+    var rawRoster = Array.isArray(snap.profiles) ? snap.profiles : []
+    var testing = Array.isArray(snap.testing_profiles) ? snap.testing_profiles : []
+    if (rawRoster.length > maxProfiles || testing.length > maxProfiles) return
 
     // Before daemonUp, so the panel it reveals is already the right one.
     onboardingPending = snap.onboarding_complete === false
@@ -241,11 +320,6 @@ Item {
       && !Array.isArray(snap.omakvn) ? snap.omakvn : {}
     pluginOutdated = plugin.state === "outdated"
     requiredPluginVersion = pluginOutdated ? boundedString(plugin.required_version) : ""
-    // A valid snapshot is definitive proof that the daemon is reachable.
-    // The socket can connect during component construction, before QML sees
-    // connectionStateChanged, so do not rely on that signal alone.
-    daemonUp = true
-
     connection = boundedString(snap.connection)
     activeProfileId = boundedString(snap.active_profile_id)
     // Keep the requested profile after a failed attempt so the disconnected
@@ -260,8 +334,6 @@ Item {
 
     // Rebuilding the profiles array on every traffic tick would reset the
     // list view; only rebuild when the roster actually changed.
-    var rawRoster = Array.isArray(snap.profiles) ? snap.profiles : []
-    if (rawRoster.length > maxProfiles) return
     var roster = rawRoster.map(function(p) {
       p = p && typeof p === "object" && !Array.isArray(p) ? p : {}
       return {
@@ -276,8 +348,6 @@ Item {
       key += roster[i].id + "|" + roster[i].name + "|" + roster[i].address + ";"
     var lat = snap.profile_latencies && typeof snap.profile_latencies === "object"
       && !Array.isArray(snap.profile_latencies) ? snap.profile_latencies : {}
-    var testing = Array.isArray(snap.testing_profiles) ? snap.testing_profiles : []
-    if (testing.length > maxProfiles) return
     var testingSet = ({})
     for (var k = 0; k < testing.length; k++) {
       var testingId = boundedString(testing[k])
@@ -337,5 +407,8 @@ Item {
       downTotal: typeof t.down_total === "number" && isFinite(t.down_total) ? t.down_total : 0,
       conns: typeof t.conn_count === "number" && isFinite(t.conn_count) ? t.conn_count : 0
     }
+    attachTimeout.stop()
+    daemonOutdated = false
+    daemonUp = true
   }
 }

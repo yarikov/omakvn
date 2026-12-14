@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+test_runtime=$(mktemp -d)
+trap 'rm -rf -- "$test_runtime"' EXIT
+test_dir=$(dirname "$0")
+mkdir "$test_runtime/kvn" "$test_runtime/config" "$test_runtime/bin"
+cp "$test_dir/../KvnService.qml" "$test_dir/ipc.qml" "$test_runtime/config/"
+ln -s /bin/true "$test_runtime/bin/kvn"
+env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR="$test_runtime" QT_QPA_PLATFORM=offscreen \
+  PATH="$test_runtime/bin:$PATH" \
+  timeout 15s quickshell --path "$test_runtime/config/ipc.qml"
