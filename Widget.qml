@@ -176,9 +176,9 @@ BarWidget {
     root.close()
   }
 
-  // Offline panel action: install guide when kvn is missing, else start it.
   function activateOffline() {
-    if (kvn.missing) openInstallPage()
+    if (kvn.daemonOutdated || kvn.awaitingSnapshot) openTui()
+    else if (kvn.missing) openInstallPage()
     else startDaemon()
   }
 
@@ -193,7 +193,7 @@ BarWidget {
   }
 
   function toggleVpn() {
-    if (kvn.missing) {
+    if (kvn.missing || kvn.daemonOutdated || kvn.awaitingSnapshot) {
       root.open()
       return
     }
@@ -264,6 +264,8 @@ BarWidget {
     fontFamily: root.fontFamily
     tooltipText: {
       if (kvn.missing) return "kvn — not installed (click for setup)"
+      if (kvn.daemonOutdated) return "kvn — update the daemon"
+      if (kvn.awaitingSnapshot) return "kvn — waiting for daemon response"
       if (!kvn.daemonUp) return "kvn — daemon not running (click to start)"
       if (kvn.onboardingPending) return "kvn — finish onboarding (click to open)"
       var update = kvn.pluginOutdated ? " · omakvn update required" : ""
@@ -326,7 +328,11 @@ BarWidget {
         Text {
           Layout.fillWidth: true
           textFormat: Text.PlainText
-          text: kvn.missing
+          text: kvn.daemonOutdated
+            ? "Update kvn and restart its daemon to control the VPN from the bar."
+            : kvn.awaitingSnapshot
+            ? "Waiting for the kvn daemon to respond."
+            : kvn.missing
             ? "kvn is not installed. Install it to control the VPN from the bar:"
             : "The kvn daemon is not running. Start it to control the VPN from the bar."
           color: root.dim
@@ -352,7 +358,8 @@ BarWidget {
 
         Button {
           Layout.fillWidth: true
-          text: kvn.missing ? "Installation guide" : "Start daemon"
+          text: kvn.daemonOutdated || kvn.awaitingSnapshot ? "Open kvn"
+            : kvn.missing ? "Installation guide" : "Start daemon"
           foreground: root.foreground
           accent: Color.accent
           fontFamily: root.fontFamily
