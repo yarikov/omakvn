@@ -169,7 +169,7 @@ BarWidget {
 
   readonly property string installUrl: "https://github.com/yarikov/kvn#installation-arch-linux"
   readonly property string installCommand:
-    "yay -S kvn-bin && systemctl --user enable --now kvn-tui.service"
+    "yay -S kvn-bin && systemctl --user enable --now kvn.service"
 
   function openInstallPage() {
     Quickshell.execDetached(["xdg-open", root.installUrl])
